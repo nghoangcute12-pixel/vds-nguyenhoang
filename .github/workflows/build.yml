@@ -13,7 +13,7 @@ jobs:
           clang -arch arm64 -isysroot "$SDK_PATH" \
             -dynamiclib -fobjc-arc \
             -miphoneos-version-min=14.0 \
-            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -framework PhotosUI -framework AVFoundation -framework Vision \
+            -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics -framework PhotosUI -framework AVFoundation -framework CoreMedia -framework UniformTypeIdentifiers -framework Vision \
             -install_name @rpath/vds-nguyenhoang.dylib \
             Tweak.m -o vds-nguyenhoang.dylib
       - name: Upload Dylib
