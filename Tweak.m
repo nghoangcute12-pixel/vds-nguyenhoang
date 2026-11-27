@@ -2,14 +2,39 @@
 #import <Photos/Photos.h>
 #import <PhotosUI/PhotosUI.h>
 #import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <Vision/Vision.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 
-static NSString *const kVDSUnlockedKey = @"vds_nh_key_unlocked_v3";
-static NSString *const kVDSSavedKeyValue = @"vds_nh_saved_key_v3";
+static NSString *const kVDSUnlockedKey = @"vds_nh_key_unlocked_v4";
+static NSString *const kVDSSavedKeyValue = @"vds_nh_saved_key_v4";
 static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
+
+@interface VDSPassThroughWindow : UIWindow
+@property (nonatomic, weak) UIView *floatingTarget;
+@property (nonatomic, weak) UIView *menuTarget;
+@end
+
+@implementation VDSPassThroughWindow
+- (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.floatingTarget && !self.floatingTarget.hidden) {
+        CGPoint pBtn = [self convertPoint:point toView:self.floatingTarget];
+        if ([self.floatingTarget pointInside:pBtn withEvent:event]) {
+            return YES;
+        }
+    }
+    if (self.menuTarget && !self.menuTarget.hidden) {
+        CGPoint pMenu = [self convertPoint:point toView:self.menuTarget];
+        if ([self.menuTarget pointInside:pMenu withEvent:event]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+@end
 
 @interface VDSFrameTask : NSObject
 @property (nonatomic, assign) NSInteger frameIndex;
@@ -22,7 +47,7 @@ static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
 @end
 
 @interface VDSMenuController : NSObject <PHPickerViewControllerDelegate, UITextFieldDelegate>
-@property (nonatomic, strong) UIWindow *overlayWindow;
+@property (nonatomic, strong) VDSPassThroughWindow *overlayWindow;
 @property (nonatomic, strong) UIButton *floatingBtn;
 @property (nonatomic, strong) UIView *menuCard;
 @property (nonatomic, strong) UIScrollView *bodyScroll;
@@ -35,10 +60,9 @@ static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
 @property (nonatomic, assign) BOOL isOpen;
 @property (nonatomic, assign) BOOL isUnlocked;
 @property (nonatomic, assign) BOOL showGridHome;
-@property (nonatomic, assign) BOOL optimizeExportOn;
 @property (nonatomic, assign) NSInteger targetFPS;
 @property (nonatomic, strong) NSMutableArray<VDSFrameTask *> *tasks;
-@property (nonatomic, assign) NSInteger pendingPickerPurpose; // 1: ảnh theo frame, 2: giải mã QR, 3: chia khung hình từ video
+@property (nonatomic, assign) NSInteger pendingPickerPurpose;
 
 + (instancetype)shared;
 - (void)startOverlay;
@@ -64,15 +88,61 @@ static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
 }
 
 - (UIColor *)cardDark {
-    return [UIColor colorWithRed:0.13 green:0.08 blue:0.14 alpha:0.96];
+    return [UIColor colorWithRed:0.14 green:0.09 blue:0.16 alpha:0.96];
 }
 
 - (UIColor *)pinkAccent {
-    return [UIColor colorWithRed:0.95 green:0.65 blue:0.78 alpha:1.0];
+    return [UIColor colorWithRed:0.96 green:0.66 blue:0.80 alpha:1.0];
 }
 
 - (UIColor *)borderRose {
-    return [UIColor colorWithRed:0.62 green:0.35 blue:0.52 alpha:0.65];
+    return [UIColor colorWithRed:0.68 green:0.42 blue:0.62 alpha:0.75];
+}
+
+- (UIImage *)generateFallbackArtSize:(CGSize)size {
+    UIGraphicsBeginImageContextWithOptions(size, YES, 2.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+
+    // Nền tím hồng đậm
+    CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
+    NSArray *cols = @[
+        (id)[UIColor colorWithRed:0.14 green:0.07 blue:0.18 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.34 green:0.15 blue:0.32 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.09 green:0.05 blue:0.12 alpha:1.0].CGColor
+    ];
+    CGFloat locs[] = {0.0, 0.55, 1.0};
+    CGGradientRef grad = CGGradientCreateWithColors(space, (__bridge CFArrayRef)cols, locs);
+    CGContextDrawLinearGradient(ctx, grad, CGPointMake(0, 0), CGPointMake(size.width, size.height), 0);
+    CGGradientRelease(grad);
+    CGColorSpaceRelease(space);
+
+    // Vòng sáng sau đầu nhân vật
+    CGFloat cx = size.width * 0.5;
+    CGFloat cy = size.height * 0.44;
+    CGFloat r = MIN(size.width, size.height) * 0.28;
+    [[UIColor colorWithRed:0.86 green:0.72 blue:0.98 alpha:0.25] setFill];
+    CGContextFillEllipseInRect(ctx, CGRectMake(cx - r * 1.2, cy - r * 1.2, r * 2.4, r * 2.4));
+
+    // Tóc bạc phủ hai bên
+    [[UIColor colorWithRed:0.86 green:0.88 blue:0.95 alpha:1.0] setFill];
+    CGContextFillEllipseInRect(ctx, CGRectMake(cx - r * 1.05, cy - r * 0.95, r * 2.1, r * 2.05));
+
+    // Khuôn mặt
+    [[UIColor colorWithRed:0.98 green:0.91 blue:0.90 alpha:1.0] setFill];
+    CGContextFillEllipseInRect(ctx, CGRectMake(cx - r * 0.72, cy - r * 0.65, r * 1.44, r * 1.45));
+
+    // Mắt tím
+    [[UIColor colorWithRed:0.55 green:0.25 blue:0.85 alpha:1.0] setFill];
+    CGContextFillEllipseInRect(ctx, CGRectMake(cx - r * 0.42, cy - r * 0.12, r * 0.24, r * 0.24));
+    CGContextFillEllipseInRect(ctx, CGRectMake(cx + r * 0.18, cy - r * 0.12, r * 0.24, r * 0.24));
+
+    // Mái tóc bạc phía trước
+    [[UIColor colorWithRed:0.92 green:0.93 blue:0.98 alpha:1.0] setFill];
+    CGContextFillEllipseInRect(ctx, CGRectMake(cx - r * 0.85, cy - r * 1.05, r * 1.7, r * 0.75));
+
+    UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return out;
 }
 
 - (UIImage *)loadUserArtwork {
@@ -87,7 +157,9 @@ static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
         UIImage *img = [UIImage imageWithContentsOfFile:p];
         if (img) return img;
     }
-    return [UIImage imageNamed:@"char_bg.jpg"] ?: [UIImage imageNamed:@"char_bg"];
+    UIImage *named = [UIImage imageNamed:@"char_bg.jpg"] ?: [UIImage imageNamed:@"char_bg"];
+    if (named) return named;
+    return [self generateFallbackArtSize:CGSizeMake(320, 160)];
 }
 
 - (UIViewController *)topVC {
@@ -99,7 +171,7 @@ static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
 }
 
 - (void)startOverlay {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (self.overlayWindow) return;
 
         UIWindowScene *scene = nil;
@@ -111,10 +183,10 @@ static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
         }
 
         self.overlayWindow = scene
-            ? [[UIWindow alloc] initWithWindowScene:scene]
-            : [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+            ? [[VDSPassThroughWindow alloc] initWithWindowScene:scene]
+            : [[VDSPassThroughWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
 
-        self.overlayWindow.windowLevel = UIWindowLevelAlert + 120;
+        self.overlayWindow.windowLevel = UIWindowLevelAlert + 50;
         self.overlayWindow.backgroundColor = [UIColor clearColor];
 
         UIViewController *root = [[UIViewController alloc] init];
@@ -123,14 +195,14 @@ static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
         [self.overlayWindow makeKeyAndVisible];
 
         self.floatingBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        self.floatingBtn.frame = CGRectMake(18, 130, 48, 48);
+        self.floatingBtn.frame = CGRectMake(16, 120, 46, 46);
         self.floatingBtn.backgroundColor = [self cardDark];
-        self.floatingBtn.layer.cornerRadius = 24;
+        self.floatingBtn.layer.cornerRadius = 23;
         self.floatingBtn.layer.borderWidth = 1.5;
         self.floatingBtn.layer.borderColor = [self pinkAccent].CGColor;
         [self.floatingBtn setTitle:@"VDS" forState:UIControlStateNormal];
         [self.floatingBtn setTitleColor:[self pinkAccent] forState:UIControlStateNormal];
-        self.floatingBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+        self.floatingBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
 
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFloating:)];
         [self.floatingBtn addGestureRecognizer:pan];
@@ -138,6 +210,8 @@ static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
         [root.view addSubview:self.floatingBtn];
 
         [self buildMenuInView:root.view];
+        self.overlayWindow.floatingTarget = self.floatingBtn;
+        self.overlayWindow.menuTarget = self.menuCard;
     });
 }
 
@@ -148,7 +222,7 @@ static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
     CGFloat hw = v.bounds.size.width / 2.0;
     CGFloat hh = v.bounds.size.height / 2.0;
     CGSize sz = v.superview.bounds.size;
-    c.x = MIN(MAX(c.x, hw + 8), sz.width - hw - 8);
+    c.x = MIN(MAX(c.x, hw + 6), sz.width - hw - 6);
     c.y = MIN(MAX(c.y, hh + 42), sz.height - hh - 30);
     v.center = c;
     [g setTranslation:CGPointZero inView:v.superview];
@@ -183,7 +257,6 @@ static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
     avatar.layer.cornerRadius = 18;
     avatar.layer.borderWidth = 1.0;
     avatar.layer.borderColor = [self pinkAccent].CGColor;
-    avatar.backgroundColor = [self cardDark];
     [topBar addSubview:avatar];
 
     UILabel *brandLbl = [[UILabel alloc] initWithFrame:CGRectMake(58, 9, w - 136, 20)];
@@ -587,7 +660,7 @@ static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
 }
 
 - (void)resetLayout {
-    self.floatingBtn.frame = CGRectMake(18, 130, 48, 48);
+    self.floatingBtn.frame = CGRectMake(16, 120, 46, 46);
     CGSize p = self.menuCard.superview.bounds.size;
     self.menuCard.center = CGPointMake(p.width / 2.0, p.height / 2.0);
     [self popup:@"Đã Đặt Lại" msg:@"Đã đưa nút nổi và menu về vị trí mặc định."];
@@ -611,7 +684,7 @@ static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
             [self scanVideoStarRuntime];
             break;
         case 5:
-            [self popup:@"Hướng Dẫn" msg:@"1. Vào CÀI ĐẶT nhập Key để mở khóa.\n2. Nhập lớp: hỏi Thư viện hoặc Ảnh sẵn.\n3. Quét QR: tự giải mã QR từ ảnh theo frame.\n4. Chia Frame: tách mốc khung hình từ video.\n5. Soi Class: dò tên class/hàm nội bộ của Video Star."];
+            [self popup:@"Hướng Dẫn" msg:@"1. Vào CÀI ĐẶT nhập Key.\n2. Đóng menu (bấm X) để thao tác bình thường trong Video Star.\n3. Chọn Nhập lớp / Quét QR / Chia Frame theo nhu cầu."];
             break;
         default:
             break;
@@ -726,7 +799,6 @@ static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
     }
 
     [self.tasks removeAllObjects];
-    // Lấy mốc chia mỗi 0.5s (tương đương 15 frame ở 30FPS) để tránh treo máy khi video dài
     CGFloat stepSec = 0.5;
     NSInteger idx = 0;
     for (CGFloat tSec = 0; tSec < duration && idx < 120; tSec += stepSec) {
