@@ -1,431 +1,561 @@
 #import <UIKit/UIKit.h>
 #import <Photos/Photos.h>
 #import <PhotosUI/PhotosUI.h>
+#import <AVFoundation/AVFoundation.h>
+#import <Vision/Vision.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 
-static NSString *const kVDSUnlockedKey = @"vds_tool_key_unlocked_v1";
-static NSString *const kVDSSavedKeyValue = @"vds_tool_saved_key_v1";
-// Đổi key mẫu dưới đây theo key bạn muốn cấp (khuyến nghị kiểm tra qua server riêng nếu phân phối)
+static NSString *const kVDSUnlockedKey = @"vds_nh_key_unlocked_v3";
+static NSString *const kVDSSavedKeyValue = @"vds_nh_saved_key_v3";
 static NSString *const kVDSValidLocalKey = @"VDS-SILVER-2026";
 
-typedef NS_ENUM(NSInteger, VDSEditMode) {
-    VDSEditModeCodePerFrame = 0,
-    VDSEditModeImagePerFrame = 1
-};
-
-@interface VDSFrameQueueItem : NSObject
+@interface VDSFrameTask : NSObject
 @property (nonatomic, assign) NSInteger frameIndex;
-@property (nonatomic, assign) CGFloat timestampSec;
-@property (nonatomic, copy) NSString *codePayload;
-@property (nonatomic, strong) UIImage *presetImage;
+@property (nonatomic, assign) CGFloat timeSec;
+@property (nonatomic, copy) NSString *qrText;
+@property (nonatomic, strong) UIImage *frameImage;
 @end
 
-@implementation VDSFrameQueueItem
+@implementation VDSFrameTask
 @end
 
-@interface VDSModMenuManager : NSObject <PHPickerViewControllerDelegate, UITextFieldDelegate>
+@interface VDSMenuController : NSObject <PHPickerViewControllerDelegate, UITextFieldDelegate>
 @property (nonatomic, strong) UIWindow *overlayWindow;
 @property (nonatomic, strong) UIButton *floatingBtn;
-@property (nonatomic, strong) UIView *menuContainer;
-@property (nonatomic, strong) UIView *contentPanel;
+@property (nonatomic, strong) UIView *menuCard;
+@property (nonatomic, strong) UIScrollView *bodyScroll;
 @property (nonatomic, strong) UIButton *tabFeatureBtn;
 @property (nonatomic, strong) UIButton *tabSettingBtn;
-@property (nonatomic, strong) UITextField *keyInputField;
-@property (nonatomic, strong) UILabel *keyStatusLabel;
+@property (nonatomic, strong) UITextField *keyField;
+@property (nonatomic, strong) UILabel *keyBadgeLabel;
+@property (nonatomic, strong) UILabel *statusPillLabel;
 
-@property (nonatomic, assign) BOOL isMenuOpen;
-@property (nonatomic, assign) BOOL isKeyUnlocked;
-@property (nonatomic, assign) BOOL autoCodeByFrame;
-@property (nonatomic, assign) BOOL autoImageByFrame;
-@property (nonatomic, assign) NSInteger projectFPS;
-@property (nonatomic, strong) NSMutableArray<VDSFrameQueueItem *> *frameQueue;
-@property (nonatomic, strong) NSMutableArray<UIImage *> *pickedLibraryImages;
+@property (nonatomic, assign) BOOL isOpen;
+@property (nonatomic, assign) BOOL isUnlocked;
+@property (nonatomic, assign) BOOL showGridHome;
+@property (nonatomic, assign) BOOL optimizeExportOn;
+@property (nonatomic, assign) NSInteger targetFPS;
+@property (nonatomic, strong) NSMutableArray<VDSFrameTask *> *tasks;
+@property (nonatomic, assign) NSInteger pendingPickerPurpose; // 1: ảnh theo frame, 2: giải mã QR, 3: chia khung hình từ video
 
-+ (instancetype)sharedInstance;
-- (void)setupOverlay;
++ (instancetype)shared;
+- (void)startOverlay;
 @end
 
-@implementation VDSModMenuManager
+@implementation VDSMenuController
 
-+ (instancetype)sharedInstance {
-    static VDSModMenuManager *instance = nil;
++ (instancetype)shared {
+    static VDSMenuController *inst = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        instance = [[VDSModMenuManager alloc] init];
-        instance.projectFPS = 30;
-        instance.frameQueue = [NSMutableArray array];
-        instance.pickedLibraryImages = [NSMutableArray array];
-        instance.isKeyUnlocked = [[NSUserDefaults standardUserDefaults] boolForKey:kVDSUnlockedKey];
+        inst = [[VDSMenuController alloc] init];
+        inst.isUnlocked = [[NSUserDefaults standardUserDefaults] boolForKey:kVDSUnlockedKey];
+        inst.showGridHome = YES;
+        inst.targetFPS = 30;
+        inst.tasks = [NSMutableArray array];
     });
-    return instance;
+    return inst;
 }
 
-- (UIViewController *)topMostViewController {
-    UIViewController *topVC = self.overlayWindow.rootViewController;
-    while (topVC.presentedViewController) {
-        topVC = topVC.presentedViewController;
-    }
-    return topVC;
+- (UIColor *)bgDark {
+    return [UIColor colorWithRed:0.08 green:0.05 blue:0.09 alpha:0.98];
 }
 
-- (UIImage *)loadCharacterBannerImage {
-    NSString *docPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-    NSString *docImg = [docPath stringByAppendingPathComponent:@"char_bg.jpg"];
-    UIImage *img = [UIImage imageWithContentsOfFile:docImg];
-    if (!img) {
-        NSString *bundlePath = [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"char_bg.jpg"];
-        img = [UIImage imageWithContentsOfFile:bundlePath];
-    }
-    if (!img) {
-        img = [UIImage imageNamed:@"char_bg.jpg"];
-    }
-    return img;
+- (UIColor *)cardDark {
+    return [UIColor colorWithRed:0.13 green:0.08 blue:0.14 alpha:0.96];
 }
 
-- (NSArray<UIImage *> *)loadBuiltInFramePresets {
-    // Ảnh có sẵn đặt trong thư mục Documents/VDSPresets (ví dụ: preset_0.jpg, preset_1.jpg...)
-    NSMutableArray<UIImage *> *presets = [NSMutableArray array];
-    NSString *docPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-    NSString *presetDir = [docPath stringByAppendingPathComponent:@"VDSPresets"];
-    NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:presetDir error:nil];
-    files = [files sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
-    for (NSString *fname in files) {
-        NSString *ext = fname.pathExtension.lowercaseString;
-        if ([ext isEqualToString:@"png"] || [ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"]) {
-            UIImage *img = [UIImage imageWithContentsOfFile:[presetDir stringByAppendingPathComponent:fname]];
-            if (img) [presets addObject:img];
-        }
-    }
-    return presets;
+- (UIColor *)pinkAccent {
+    return [UIColor colorWithRed:0.95 green:0.65 blue:0.78 alpha:1.0];
 }
 
-- (void)setupOverlay {
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+- (UIColor *)borderRose {
+    return [UIColor colorWithRed:0.62 green:0.35 blue:0.52 alpha:0.65];
+}
+
+- (UIImage *)loadUserArtwork {
+    NSString *docDir = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+    NSArray<NSString *> *paths = @[
+        [docDir stringByAppendingPathComponent:@"char_bg.jpg"],
+        [docDir stringByAppendingPathComponent:@"char_bg.png"],
+        [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"char_bg.jpg"],
+        [[[NSBundle mainBundle] bundlePath] stringByAppendingPathComponent:@"char_bg.png"]
+    ];
+    for (NSString *p in paths) {
+        UIImage *img = [UIImage imageWithContentsOfFile:p];
+        if (img) return img;
+    }
+    return [UIImage imageNamed:@"char_bg.jpg"] ?: [UIImage imageNamed:@"char_bg"];
+}
+
+- (UIViewController *)topVC {
+    UIViewController *vc = self.overlayWindow.rootViewController;
+    while (vc.presentedViewController) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
+
+- (void)startOverlay {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (self.overlayWindow) return;
 
-        UIWindowScene *activeScene = nil;
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if (scene.activationState == UISceneActivationStateForegroundActive && [scene isKindOfClass:[UIWindowScene class]]) {
-                activeScene = (UIWindowScene *)scene;
+        UIWindowScene *scene = nil;
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if (s.activationState == UISceneActivationStateForegroundActive && [s isKindOfClass:[UIWindowScene class]]) {
+                scene = (UIWindowScene *)s;
                 break;
             }
         }
 
-        self.overlayWindow = activeScene
-            ? [[UIWindow alloc] initWithWindowScene:activeScene]
+        self.overlayWindow = scene
+            ? [[UIWindow alloc] initWithWindowScene:scene]
             : [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
 
-        self.overlayWindow.windowLevel = UIWindowLevelAlert + 100;
+        self.overlayWindow.windowLevel = UIWindowLevelAlert + 120;
         self.overlayWindow.backgroundColor = [UIColor clearColor];
-        self.overlayWindow.userInteractionEnabled = YES;
 
-        UIViewController *rootVC = [[UIViewController alloc] init];
-        rootVC.view.backgroundColor = [UIColor clearColor];
-        self.overlayWindow.rootViewController = rootVC;
+        UIViewController *root = [[UIViewController alloc] init];
+        root.view.backgroundColor = [UIColor clearColor];
+        self.overlayWindow.rootViewController = root;
         [self.overlayWindow makeKeyAndVisible];
 
         self.floatingBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-        self.floatingBtn.frame = CGRectMake(20, 140, 50, 50);
-        self.floatingBtn.backgroundColor = [UIColor colorWithRed:0.13 green:0.12 blue:0.16 alpha:0.94];
-        self.floatingBtn.layer.cornerRadius = 25;
+        self.floatingBtn.frame = CGRectMake(18, 130, 48, 48);
+        self.floatingBtn.backgroundColor = [self cardDark];
+        self.floatingBtn.layer.cornerRadius = 24;
         self.floatingBtn.layer.borderWidth = 1.5;
-        self.floatingBtn.layer.borderColor = [UIColor colorWithRed:0.68 green:0.52 blue:0.85 alpha:0.90].CGColor;
+        self.floatingBtn.layer.borderColor = [self pinkAccent].CGColor;
         [self.floatingBtn setTitle:@"VDS" forState:UIControlStateNormal];
-        [self.floatingBtn setTitleColor:[UIColor colorWithRed:0.90 green:0.88 blue:0.95 alpha:1.0] forState:UIControlStateNormal];
+        [self.floatingBtn setTitleColor:[self pinkAccent] forState:UIControlStateNormal];
         self.floatingBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
 
-        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(dragFloating:)];
         [self.floatingBtn addGestureRecognizer:pan];
-        [self.floatingBtn addTarget:self action:@selector(toggleMenu) forControlEvents:UIControlEventTouchUpInside];
+        [self.floatingBtn addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+        [root.view addSubview:self.floatingBtn];
 
-        [rootVC.view addSubview:self.floatingBtn];
-        [self buildMenuUIInView:rootVC.view];
+        [self buildMenuInView:root.view];
     });
 }
 
-- (void)handlePan:(UIPanGestureRecognizer *)gesture {
-    UIView *piece = gesture.view;
-    CGPoint translation = [gesture translationInView:piece.superview];
-    CGPoint newCenter = CGPointMake(piece.center.x + translation.x, piece.center.y + translation.y);
-
-    CGFloat halfW = piece.bounds.size.width / 2.0;
-    CGFloat halfH = piece.bounds.size.height / 2.0;
-    CGSize screenSize = piece.superview.bounds.size;
-
-    newCenter.x = MIN(MAX(newCenter.x, halfW + 8), screenSize.width - halfW - 8);
-    newCenter.y = MIN(MAX(newCenter.y, halfH + 40), screenSize.height - halfH - 30);
-
-    piece.center = newCenter;
-    [gesture setTranslation:CGPointZero inView:piece.superview];
+- (void)dragFloating:(UIPanGestureRecognizer *)g {
+    UIView *v = g.view;
+    CGPoint d = [g translationInView:v.superview];
+    CGPoint c = CGPointMake(v.center.x + d.x, v.center.y + d.y);
+    CGFloat hw = v.bounds.size.width / 2.0;
+    CGFloat hh = v.bounds.size.height / 2.0;
+    CGSize sz = v.superview.bounds.size;
+    c.x = MIN(MAX(c.x, hw + 8), sz.width - hw - 8);
+    c.y = MIN(MAX(c.y, hh + 42), sz.height - hh - 30);
+    v.center = c;
+    [g setTranslation:CGPointZero inView:v.superview];
 }
 
-- (void)buildMenuUIInView:(UIView *)parentView {
-    CGFloat w = MIN(parentView.bounds.size.width - 36, 348);
-    CGFloat h = 490;
+- (void)togglePanel {
+    self.isOpen = !self.isOpen;
+    self.menuCard.hidden = !self.isOpen;
+}
 
-    self.menuContainer = [[UIView alloc] initWithFrame:CGRectMake((parentView.bounds.size.width - w) / 2.0,
-                                                                 (parentView.bounds.size.height - h) / 2.0,
-                                                                 w, h)];
-    self.menuContainer.backgroundColor = [UIColor colorWithRed:0.10 green:0.10 blue:0.13 alpha:0.98];
-    self.menuContainer.layer.cornerRadius = 18;
-    self.menuContainer.layer.borderWidth = 1.2;
-    self.menuContainer.layer.borderColor = [UIColor colorWithRed:0.62 green:0.46 blue:0.82 alpha:0.80].CGColor;
-    self.menuContainer.clipsToBounds = YES;
-    self.menuContainer.hidden = YES;
+- (void)buildMenuInView:(UIView *)parent {
+    CGFloat w = MIN(parent.bounds.size.width - 28, 356);
+    CGFloat h = MIN(parent.bounds.size.height - 96, 560);
 
-    UIView *headerBox = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 126)];
-    UIImageView *bgImgView = [[UIImageView alloc] initWithFrame:headerBox.bounds];
-    bgImgView.contentMode = UIViewContentModeScaleAspectFill;
-    bgImgView.clipsToBounds = YES;
-    UIImage *charImg = [self loadCharacterBannerImage];
-    bgImgView.image = charImg;
-    bgImgView.backgroundColor = [UIColor colorWithRed:0.18 green:0.17 blue:0.23 alpha:1.0];
-    [headerBox addSubview:bgImgView];
+    self.menuCard = [[UIView alloc] initWithFrame:CGRectMake((parent.bounds.size.width - w) / 2.0,
+                                                            (parent.bounds.size.height - h) / 2.0,
+                                                            w, h)];
+    self.menuCard.backgroundColor = [self bgDark];
+    self.menuCard.layer.cornerRadius = 20;
+    self.menuCard.layer.borderWidth = 1.3;
+    self.menuCard.layer.borderColor = [self borderRose].CGColor;
+    self.menuCard.clipsToBounds = YES;
+    self.menuCard.hidden = YES;
 
-    CAGradientLayer *grad = [CAGradientLayer layer];
-    grad.frame = headerBox.bounds;
-    grad.colors = @[
-        (id)[UIColor colorWithRed:0.08 green:0.08 blue:0.11 alpha:0.32].CGColor,
-        (id)[UIColor colorWithRed:0.10 green:0.10 blue:0.13 alpha:0.96].CGColor
-    ];
-    [headerBox.layer addSublayer:grad];
+    UIView *topBar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, 58)];
+    topBar.backgroundColor = [UIColor colorWithRed:0.11 green:0.07 blue:0.12 alpha:1.0];
 
-    UILabel *titleLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, 14, w - 70, 22)];
-    titleLbl.text = @"SILVER VIOLET // VDS";
-    titleLbl.textColor = [UIColor colorWithRed:0.92 green:0.90 blue:0.97 alpha:1.0];
-    titleLbl.font = [UIFont boldSystemFontOfSize:16];
-    [headerBox addSubview:titleLbl];
+    UIImageView *avatar = [[UIImageView alloc] initWithFrame:CGRectMake(14, 11, 36, 36)];
+    avatar.image = [self loadUserArtwork];
+    avatar.contentMode = UIViewContentModeScaleAspectFill;
+    avatar.clipsToBounds = YES;
+    avatar.layer.cornerRadius = 18;
+    avatar.layer.borderWidth = 1.0;
+    avatar.layer.borderColor = [self pinkAccent].CGColor;
+    avatar.backgroundColor = [self cardDark];
+    [topBar addSubview:avatar];
 
-    UILabel *subLbl = [[UILabel alloc] initWithFrame:CGRectMake(16, 38, w - 90, 18)];
-    subLbl.text = self.isKeyUnlocked ? @"Key Status: ĐÃ KÍCH HOẠT" : @"Key Status: CHƯA NHẬP KEY";
-    subLbl.textColor = self.isKeyUnlocked
-        ? [UIColor colorWithRed:0.55 green:0.90 blue:0.68 alpha:1.0]
-        : [UIColor colorWithRed:0.95 green:0.55 blue:0.68 alpha:1.0];
-    subLbl.font = [UIFont boldSystemFontOfSize:11];
-    [headerBox addSubview:subLbl];
+    UILabel *brandLbl = [[UILabel alloc] initWithFrame:CGRectMake(58, 9, w - 136, 20)];
+    brandLbl.text = @"NguyenHoang VDS";
+    brandLbl.textColor = [UIColor whiteColor];
+    brandLbl.font = [UIFont boldSystemFontOfSize:16];
+    [topBar addSubview:brandLbl];
+
+    self.statusPillLabel = [[UILabel alloc] initWithFrame:CGRectMake(58, 30, w - 136, 16)];
+    self.statusPillLabel.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
+    [self refreshKeyUI];
+    [topBar addSubview:self.statusPillLabel];
+
+    UIButton *homeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    homeBtn.frame = CGRectMake(w - 72, 14, 28, 28);
+    homeBtn.backgroundColor = [self cardDark];
+    homeBtn.layer.cornerRadius = 8;
+    [homeBtn setTitle:@"⌂" forState:UIControlStateNormal];
+    [homeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [homeBtn addTarget:self action:@selector(toggleGridHome) forControlEvents:UIControlEventTouchUpInside];
+    [topBar addSubview:homeBtn];
 
     UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    closeBtn.frame = CGRectMake(w - 44, 12, 32, 32);
-    closeBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.17 blue:0.22 alpha:0.88];
-    closeBtn.layer.cornerRadius = 16;
+    closeBtn.frame = CGRectMake(w - 38, 14, 28, 28);
+    closeBtn.backgroundColor = [self cardDark];
+    closeBtn.layer.cornerRadius = 8;
     [closeBtn setTitle:@"✕" forState:UIControlStateNormal];
     [closeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [closeBtn addTarget:self action:@selector(toggleMenu) forControlEvents:UIControlEventTouchUpInside];
-    [headerBox addSubview:closeBtn];
+    [closeBtn addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+    [topBar addSubview:closeBtn];
 
-    [self.menuContainer addSubview:headerBox];
+    [self.menuCard addSubview:topBar];
 
-    CGFloat tabY = 134;
     CGFloat tabW = (w - 36) / 2.0;
-
     self.tabFeatureBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.tabFeatureBtn.frame = CGRectMake(12, tabY, tabW, 34);
-    self.tabFeatureBtn.layer.cornerRadius = 9;
+    self.tabFeatureBtn.frame = CGRectMake(14, 62, tabW, 34);
+    self.tabFeatureBtn.layer.cornerRadius = 10;
     self.tabFeatureBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
     [self.tabFeatureBtn setTitle:@"TÍNH NĂNG" forState:UIControlStateNormal];
-    [self.tabFeatureBtn addTarget:self action:@selector(switchToFeatureTab) forControlEvents:UIControlEventTouchUpInside];
+    [self.tabFeatureBtn addTarget:self action:@selector(openFeatureTab) forControlEvents:UIControlEventTouchUpInside];
 
     self.tabSettingBtn = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.tabSettingBtn.frame = CGRectMake(24 + tabW, tabY, tabW, 34);
-    self.tabSettingBtn.layer.cornerRadius = 9;
+    self.tabSettingBtn.frame = CGRectMake(22 + tabW, 62, tabW, 34);
+    self.tabSettingBtn.layer.cornerRadius = 10;
     self.tabSettingBtn.titleLabel.font = [UIFont boldSystemFontOfSize:13];
-    [self.tabSettingBtn setTitle:@"CÀI ĐẶT & KEY" forState:UIControlStateNormal];
-    [self.tabSettingBtn addTarget:self action:@selector(switchToSettingTab) forControlEvents:UIControlEventTouchUpInside];
+    [self.tabSettingBtn setTitle:@"CÀI ĐẶT" forState:UIControlStateNormal];
+    [self.tabSettingBtn addTarget:self action:@selector(openSettingTab) forControlEvents:UIControlEventTouchUpInside];
 
-    [self.menuContainer addSubview:self.tabFeatureBtn];
-    [self.menuContainer addSubview:self.tabSettingBtn];
+    [self.menuCard addSubview:self.tabFeatureBtn];
+    [self.menuCard addSubview:self.tabSettingBtn];
 
-    self.contentPanel = [[UIView alloc] initWithFrame:CGRectMake(12, 178, w - 24, h - 190)];
-    [self.menuContainer addSubview:self.contentPanel];
+    self.bodyScroll = [[UIScrollView alloc] initWithFrame:CGRectMake(14, 104, w - 28, h - 114)];
+    self.bodyScroll.showsVerticalScrollIndicator = NO;
+    [self.menuCard addSubview:self.bodyScroll];
 
-    // Nếu chưa có key thì mở thẳng tab Cài đặt & Key
-    if (self.isKeyUnlocked) {
-        [self switchToFeatureTab];
+    [self openFeatureTab];
+    [parent addSubview:self.menuCard];
+}
+
+- (void)refreshKeyUI {
+    if (self.isUnlocked) {
+        self.statusPillLabel.text = @"● Đã kích hoạt Key";
+        self.statusPillLabel.textColor = [UIColor colorWithRed:0.35 green:0.90 blue:0.65 alpha:1.0];
+        self.keyBadgeLabel.text = @"Đã mở khóa • Key hợp lệ";
+        self.keyBadgeLabel.textColor = [UIColor colorWithRed:0.35 green:0.90 blue:0.65 alpha:1.0];
     } else {
-        [self switchToSettingTab];
-    }
-    [parentView addSubview:self.menuContainer];
-}
-
-- (void)styleActiveTab:(UIButton *)activeBtn inactiveBtn:(UIButton *)inactiveBtn {
-    activeBtn.backgroundColor = [UIColor colorWithRed:0.58 green:0.42 blue:0.80 alpha:0.95];
-    [activeBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-
-    inactiveBtn.backgroundColor = [UIColor colorWithRed:0.16 green:0.16 blue:0.20 alpha:0.9];
-    [inactiveBtn setTitleColor:[UIColor colorWithRed:0.66 green:0.66 blue:0.74 alpha:1.0] forState:UIControlStateNormal];
-}
-
-- (void)clearContentPanel {
-    for (UIView *sub in self.contentPanel.subviews) {
-        [sub removeFromSuperview];
+        self.statusPillLabel.text = @"● Yêu cầu nhập Key";
+        self.statusPillLabel.textColor = [self pinkAccent];
+        self.keyBadgeLabel.text = @"Đang khóa • Nhập Key để mở";
+        self.keyBadgeLabel.textColor = [UIColor colorWithRed:0.98 green:0.55 blue:0.68 alpha:1.0];
     }
 }
 
-- (BOOL)ensureKeyUnlockedOrPrompt {
-    if (self.isKeyUnlocked) return YES;
-
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Yêu Cầu Kích Hoạt Key"
-                                                                    message:@"Bạn cần nhập Key hợp lệ trong tab CÀI ĐẶT & KEY để mở khóa tính năng tự động."
-                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Mở Nhập Key"
-                                             style:UIAlertActionStyleDefault
-                                           handler:^(UIAlertAction * _Nonnull action) {
-        [self switchToSettingTab];
+- (BOOL)checkKeyBeforeRun {
+    if (self.isUnlocked) return YES;
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:@"Yêu Cầu Key"
+                                                               message:@"Bạn chưa nhập đúng Key. Vào tab CÀI ĐẶT để kích hoạt Key trước khi dùng tính năng."
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"Sang Cài Đặt"
+                                        style:UIAlertActionStyleDefault
+                                      handler:^(UIAlertAction * _Nonnull action) {
+        [self openSettingTab];
     }]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
-    [[self topMostViewController] presentViewController:alert animated:YES completion:nil];
+    [a addAction:[UIAlertAction actionWithTitle:@"Đóng" style:UIAlertActionStyleCancel handler:nil]];
+    [[self topVC] presentViewController:a animated:YES completion:nil];
     return NO;
 }
 
-- (UIView *)createActionCardWithTitle:(NSString *)title
-                             subtitle:(NSString *)subtitle
-                                frame:(CGRect)frame
-                                 isOn:(BOOL)isOn
-                           toggleAction:(SEL)toggleAction
-                              runTitle:(NSString *)runTitle
-                              runAction:(SEL)runAction {
-    UIView *card = [[UIView alloc] initWithFrame:frame];
-    card.backgroundColor = [UIColor colorWithRed:0.15 green:0.15 blue:0.20 alpha:0.94];
-    card.layer.cornerRadius = 12;
-    card.layer.borderWidth = 0.8;
-    card.layer.borderColor = [UIColor colorWithRed:0.48 green:0.38 blue:0.64 alpha:0.50].CGColor;
+- (void)toggleGridHome {
+    self.showGridHome = !self.showGridHome;
+    [self openFeatureTab];
+}
 
-    UILabel *tLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, frame.size.width - 76, 20)];
+- (void)clearBody {
+    for (UIView *v in self.bodyScroll.subviews) {
+        [v removeFromSuperview];
+    }
+}
+
+- (void)openFeatureTab {
+    self.tabFeatureBtn.backgroundColor = [self pinkAccent];
+    [self.tabFeatureBtn setTitleColor:[UIColor colorWithRed:0.14 green:0.07 blue:0.12 alpha:1.0] forState:UIControlStateNormal];
+
+    self.tabSettingBtn.backgroundColor = [self cardDark];
+    [self.tabSettingBtn setTitleColor:[UIColor colorWithRed:0.78 green:0.72 blue:0.80 alpha:1.0] forState:UIControlStateNormal];
+
+    [self clearBody];
+    CGFloat w = self.bodyScroll.bounds.size.width;
+    CGFloat y = 0;
+
+    UIView *bannerBox = [[UIView alloc] initWithFrame:CGRectMake(0, y, w, 152)];
+    bannerBox.backgroundColor = [self cardDark];
+    bannerBox.layer.cornerRadius = 16;
+    bannerBox.layer.borderWidth = 1.0;
+    bannerBox.layer.borderColor = [self borderRose].CGColor;
+    bannerBox.clipsToBounds = YES;
+
+    UIImageView *bannerImg = [[UIImageView alloc] initWithFrame:bannerBox.bounds];
+    bannerImg.image = [self loadUserArtwork];
+    bannerImg.contentMode = UIViewContentModeScaleAspectFill;
+    bannerImg.clipsToBounds = YES;
+    [bannerBox addSubview:bannerImg];
+
+    CAGradientLayer *grad = [CAGradientLayer layer];
+    grad.frame = bannerBox.bounds;
+    grad.colors = @[
+        (id)[UIColor clearColor].CGColor,
+        (id)[UIColor colorWithRed:0.08 green:0.05 blue:0.09 alpha:0.82].CGColor
+    ];
+    [bannerBox.layer addSublayer:grad];
+
+    UILabel *bannerCap = [[UILabel alloc] initWithFrame:CGRectMake(12, 124, w - 24, 20)];
+    bannerCap.text = self.isUnlocked ? @"♡ VDS Menu • Đã mở khóa" : @"♡ VDS Menu • Chưa nhập Key";
+    bannerCap.textAlignment = NSTextAlignmentCenter;
+    bannerCap.textColor = [UIColor whiteColor];
+    bannerCap.font = [UIFont boldSystemFontOfSize:12];
+    [bannerBox addSubview:bannerCap];
+
+    [self.bodyScroll addSubview:bannerBox];
+    y += 162;
+
+    if (self.showGridHome) {
+        NSArray<NSDictionary *> *gridItems = @[
+            @{@"icon": @"▶", @"title": @"Nhập lớp"},
+            @{@"icon": @"QR", @"title": @"Quét QR"},
+            @{@"icon": @"⚙", @"title": @"Cài đặt"},
+            @{@"icon": @"★", @"title": @"Chia Frame"},
+            @{@"icon": @"◆", @"title": @"Soi Class"},
+            @{@"icon": @"?", @"title": @"Hướng dẫn"}
+        ];
+
+        CGFloat gap = 8;
+        CGFloat itemW = (w - gap * 2) / 3.0;
+        CGFloat itemH = 74;
+
+        for (NSInteger i = 0; i < gridItems.count; i++) {
+            NSInteger row = i / 3;
+            NSInteger col = i % 3;
+            UIButton *tile = [UIButton buttonWithType:UIButtonTypeCustom];
+            tile.frame = CGRectMake(col * (itemW + gap), y + row * (itemH + gap), itemW, itemH);
+            tile.backgroundColor = [self cardDark];
+            tile.layer.cornerRadius = 14;
+            tile.layer.borderWidth = 1.0;
+            tile.layer.borderColor = [self borderRose].CGColor;
+            tile.tag = i;
+
+            UILabel *ic = [[UILabel alloc] initWithFrame:CGRectMake(0, 12, itemW, 24)];
+            ic.text = gridItems[i][@"icon"];
+            ic.textAlignment = NSTextAlignmentCenter;
+            ic.textColor = [self pinkAccent];
+            ic.font = [UIFont boldSystemFontOfSize:16];
+            ic.userInteractionEnabled = NO;
+            [tile addSubview:ic];
+
+            UILabel *lb = [[UILabel alloc] initWithFrame:CGRectMake(4, 40, itemW - 8, 22)];
+            lb.text = gridItems[i][@"title"];
+            lb.textAlignment = NSTextAlignmentCenter;
+            lb.textColor = [UIColor whiteColor];
+            lb.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+            lb.userInteractionEnabled = NO;
+            [tile addSubview:lb];
+
+            [tile addTarget:self action:@selector(onGridTileTap:) forControlEvents:UIControlEventTouchUpInside];
+            [self.bodyScroll addSubview:tile];
+        }
+
+        y += itemH * 2 + gap + 12;
+
+        UIButton *allBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        allBtn.frame = CGRectMake(0, y, w, 28);
+        [allBtn setTitle:@"Tất cả chức năng ›" forState:UIControlStateNormal];
+        [allBtn setTitleColor:[UIColor colorWithRed:0.82 green:0.75 blue:0.86 alpha:1.0] forState:UIControlStateNormal];
+        allBtn.titleLabel.font = [UIFont systemFontOfSize:12];
+        [allBtn addTarget:self action:@selector(toggleGridHome) forControlEvents:UIControlEventTouchUpInside];
+        [self.bodyScroll addSubview:allBtn];
+        y += 34;
+    } else {
+        [self.bodyScroll addSubview:[self makeFeatureRow:@"Nhập Lớp / Ảnh Theo Frame"
+                                                   badge:@"Multi-Layer"
+                                                    desc:@"Hỏi chọn Thư viện hoặc Ảnh sẵn, xếp thứ tự theo khung hình."
+                                                       y:y
+                                                  action:@selector(askImageSourceAndRun)]];
+        y += 86;
+
+        [self.bodyScroll addSubview:[self makeFeatureRow:@"Quét & Nhập Mã QR Theo Frame"
+                                                   badge:@"Vision QR"
+                                                    desc:@"Chọn ảnh chứa mã QR để đọc nội dung và xếp theo từng frame."
+                                                       y:y
+                                                  action:@selector(pickQRImages)]];
+        y += 86;
+
+        [self.bodyScroll addSubview:[self makeFeatureRow:@"Chia Khung Hình Từ Video"
+                                                   badge:@"AVFoundation"
+                                                    desc:@"Chọn video để tách mốc thời gian & khung hình theo FPS."
+                                                       y:y
+                                                  action:@selector(pickVideoToSplitFrames)]];
+        y += 86;
+
+        [self.bodyScroll addSubview:[self makeFeatureRow:@"Soi Class & Method Video Star"
+                                                   badge:@"Runtime Scan"
+                                                    desc:@"Dò tên class/hàm liên quan Scene, Layer, QR, Preset trong app."
+                                                       y:y
+                                                  action:@selector(scanVideoStarRuntime)]];
+        y += 86;
+    }
+
+    self.bodyScroll.contentSize = CGSizeMake(w, y + 10);
+}
+
+- (UIView *)makeFeatureRow:(NSString *)title
+                     badge:(NSString *)badge
+                      desc:(NSString *)desc
+                         y:(CGFloat)y
+                    action:(SEL)action {
+    CGFloat w = self.bodyScroll.bounds.size.width;
+    UIView *box = [[UIView alloc] initWithFrame:CGRectMake(0, y, w, 78)];
+    box.backgroundColor = [self cardDark];
+    box.layer.cornerRadius = 14;
+    box.layer.borderWidth = 1.0;
+    box.layer.borderColor = [self borderRose].CGColor;
+
+    UILabel *tLbl = [[UILabel alloc] initWithFrame:CGRectMake(14, 10, w - 120, 20)];
     tLbl.text = title;
-    tLbl.textColor = [UIColor colorWithRed:0.92 green:0.90 blue:0.97 alpha:1.0];
-    tLbl.font = [UIFont boldSystemFontOfSize:13];
-    [card addSubview:tLbl];
+    tLbl.textColor = [UIColor whiteColor];
+    tLbl.font = [UIFont boldSystemFontOfSize:14];
+    [box addSubview:tLbl];
 
-    UILabel *sLbl = [[UILabel alloc] initWithFrame:CGRectMake(12, 27, frame.size.width - 76, 28)];
-    sLbl.text = subtitle;
-    sLbl.textColor = [UIColor colorWithRed:0.68 green:0.68 blue:0.76 alpha:1.0];
-    sLbl.font = [UIFont systemFontOfSize:11];
-    sLbl.numberOfLines = 2;
-    [card addSubview:sLbl];
+    UILabel *bLbl = [[UILabel alloc] initWithFrame:CGRectMake(w - 102, 11, 88, 18)];
+    bLbl.text = badge;
+    bLbl.textAlignment = NSTextAlignmentRight;
+    bLbl.textColor = [self pinkAccent];
+    bLbl.font = [UIFont boldSystemFontOfSize:10.5];
+    [box addSubview:bLbl];
 
-    UISwitch *sw = [[UISwitch alloc] initWithFrame:CGRectMake(frame.size.width - 62, 12, 51, 31)];
-    sw.on = isOn;
-    sw.onTintColor = [UIColor colorWithRed:0.60 green:0.44 blue:0.84 alpha:1.0];
-    [sw addTarget:self action:toggleAction forControlEvents:UIControlEventValueChanged];
-    [card addSubview:sw];
+    UILabel *dLbl = [[UILabel alloc] initWithFrame:CGRectMake(14, 32, w - 42, 36)];
+    dLbl.text = desc;
+    dLbl.textColor = [UIColor colorWithRed:0.75 green:0.70 blue:0.78 alpha:1.0];
+    dLbl.font = [UIFont systemFontOfSize:11.5];
+    dLbl.numberOfLines = 2;
+    [box addSubview:dLbl];
 
-    UIButton *runBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    runBtn.frame = CGRectMake(12, 58, frame.size.width - 24, 28);
-    runBtn.backgroundColor = [UIColor colorWithRed:0.27 green:0.20 blue:0.38 alpha:0.95];
-    runBtn.layer.cornerRadius = 7;
-    [runBtn setTitle:runTitle forState:UIControlStateNormal];
-    [runBtn setTitleColor:[UIColor colorWithRed:0.93 green:0.90 blue:0.99 alpha:1.0] forState:UIControlStateNormal];
-    runBtn.titleLabel.font = [UIFont boldSystemFontOfSize:11.5];
-    [runBtn addTarget:self action:runAction forControlEvents:UIControlEventTouchUpInside];
-    [card addSubview:runBtn];
+    UIButton *tapBtn = [UIButton buttonWithType:UIButtonTypeCustom];
+    tapBtn.frame = box.bounds;
+    [tapBtn addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    [box addSubview:tapBtn];
 
-    return card;
+    return box;
 }
 
-- (void)switchToFeatureTab {
-    [self styleActiveTab:self.tabFeatureBtn inactiveBtn:self.tabSettingBtn];
-    [self clearContentPanel];
+- (void)openSettingTab {
+    self.tabSettingBtn.backgroundColor = [self pinkAccent];
+    [self.tabSettingBtn setTitleColor:[UIColor colorWithRed:0.14 green:0.07 blue:0.12 alpha:1.0] forState:UIControlStateNormal];
 
-    CGFloat cw = self.contentPanel.bounds.size.width;
+    self.tabFeatureBtn.backgroundColor = [self cardDark];
+    [self.tabFeatureBtn setTitleColor:[UIColor colorWithRed:0.78 green:0.72 blue:0.80 alpha:1.0] forState:UIControlStateNormal];
 
-    [self.contentPanel addSubview:[self createActionCardWithTitle:@"Tự Động Nhập Code Theo Khung Hình"
-                                                         subtitle:@"Chạy chuỗi code/preset theo từng frame/mốc thời gian."
-                                                            frame:CGRectMake(0, 0, cw, 94)
-                                                             isOn:self.autoCodeByFrame
-                                                     toggleAction:@selector(onToggleAutoCode:)
-                                                         runTitle:@"Nạp & Chạy Code Theo Khung Hình"
-                                                        runAction:@selector(promptCodeFrames)]];
+    [self clearBody];
+    CGFloat w = self.bodyScroll.bounds.size.width;
+    CGFloat y = 0;
 
-    [self.contentPanel addSubview:[self createActionCardWithTitle:@"Tự Động Nhập Ảnh Theo Khung Hình"
-                                                         subtitle:@"Hỏi chọn Thư viện hoặc Ảnh sẵn, tự nạp theo frame."
-                                                            frame:CGRectMake(0, 102, cw, 94)
-                                                             isOn:self.autoImageByFrame
-                                                     toggleAction:@selector(onToggleAutoImage:)
-                                                         runTitle:@"Chọn Nguồn Ảnh & Nhập Theo Frame"
-                                                        runAction:@selector(askImageSourceForFrames)]];
+    UIView *keyBox = [[UIView alloc] initWithFrame:CGRectMake(0, y, w, 126)];
+    keyBox.backgroundColor = [self cardDark];
+    keyBox.layer.cornerRadius = 14;
+    keyBox.layer.borderWidth = 1.0;
+    keyBox.layer.borderColor = [self borderRose].CGColor;
 
-    UIButton *inspectBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    inspectBtn.frame = CGRectMake(0, 206, cw, 34);
-    inspectBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.18 blue:0.24 alpha:0.95];
-    inspectBtn.layer.cornerRadius = 8;
-    [inspectBtn setTitle:@"Soi Class Runtime Video Star (Debug)" forState:UIControlStateNormal];
-    [inspectBtn setTitleColor:[UIColor colorWithRed:0.78 green:0.66 blue:0.95 alpha:1.0] forState:UIControlStateNormal];
-    inspectBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
-    [inspectBtn addTarget:self action:@selector(dumpRuntimeClassesPreview) forControlEvents:UIControlEventTouchUpInside];
-    [self.contentPanel addSubview:inspectBtn];
-}
+    UILabel *kTitle = [[UILabel alloc] initWithFrame:CGRectMake(12, 10, w - 130, 20)];
+    kTitle.text = @"Xác Thực Key";
+    kTitle.textColor = [UIColor whiteColor];
+    kTitle.font = [UIFont boldSystemFontOfSize:14];
+    [keyBox addSubview:kTitle];
 
-- (void)switchToSettingTab {
-    [self styleActiveTab:self.tabSettingBtn inactiveBtn:self.tabFeatureBtn];
-    [self clearContentPanel];
+    self.keyBadgeLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 30, w - 24, 16)];
+    self.keyBadgeLabel.font = [UIFont boldSystemFontOfSize:11];
+    [self refreshKeyUI];
+    [keyBox addSubview:self.keyBadgeLabel];
 
-    CGFloat cw = self.contentPanel.bounds.size.width;
-
-    UIView *keyCard = [[UIView alloc] initWithFrame:CGRectMake(0, 0, cw, 138)];
-    keyCard.backgroundColor = [UIColor colorWithRed:0.15 green:0.15 blue:0.20 alpha:0.94];
-    keyCard.layer.cornerRadius = 12;
-    keyCard.layer.borderWidth = 0.8;
-    keyCard.layer.borderColor = [UIColor colorWithRed:0.48 green:0.38 blue:0.64 alpha:0.55].CGColor;
-
-    UILabel *kTitle = [[UILabel alloc] initWithFrame:CGRectMake(12, 8, cw - 24, 20)];
-    kTitle.text = @"XÁC THỰC KEY SỬ DỤNG";
-    kTitle.textColor = [UIColor colorWithRed:0.92 green:0.90 blue:0.97 alpha:1.0];
-    kTitle.font = [UIFont boldSystemFontOfSize:13];
-    [keyCard addSubview:kTitle];
-
-    self.keyInputField = [[UITextField alloc] initWithFrame:CGRectMake(12, 34, cw - 24, 34)];
-    self.keyInputField.backgroundColor = [UIColor colorWithRed:0.09 green:0.09 blue:0.12 alpha:1.0];
-    self.keyInputField.textColor = [UIColor whiteColor];
-    self.keyInputField.font = [UIFont systemFontOfSize:13];
-    self.keyInputField.placeholder = @"Nhập Key kích hoạt...";
-    self.keyInputField.borderStyle = UITextBorderStyleRoundedRect;
-    self.keyInputField.returnKeyType = UIReturnKeyDone;
-    self.keyInputField.delegate = self;
+    self.keyField = [[UITextField alloc] initWithFrame:CGRectMake(12, 50, w - 104, 32)];
+    self.keyField.backgroundColor = [self bgDark];
+    self.keyField.textColor = [UIColor whiteColor];
+    self.keyField.placeholder = @"Nhập Key tại đây...";
+    self.keyField.font = [UIFont systemFontOfSize:12.5];
+    self.keyField.borderStyle = UITextBorderStyleRoundedRect;
+    self.keyField.returnKeyType = UIReturnKeyDone;
+    self.keyField.delegate = self;
     NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:kVDSSavedKeyValue];
-    if (saved.length > 0) self.keyInputField.text = saved;
-    [keyCard addSubview:self.keyInputField];
+    if (saved.length > 0) self.keyField.text = saved;
+    [keyBox addSubview:self.keyField];
 
-    UIButton *verifyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    verifyBtn.frame = CGRectMake(12, 74, (cw - 32) / 2.0, 30);
-    verifyBtn.backgroundColor = [UIColor colorWithRed:0.56 green:0.40 blue:0.78 alpha:0.95];
-    verifyBtn.layer.cornerRadius = 7;
-    [verifyBtn setTitle:@"Kích Hoạt Key" forState:UIControlStateNormal];
-    [verifyBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    verifyBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
-    [verifyBtn addTarget:self action:@selector(verifyKeyAction) forControlEvents:UIControlEventTouchUpInside];
-    [keyCard addSubview:verifyBtn];
+    UIButton *okKeyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    okKeyBtn.frame = CGRectMake(w - 84, 50, 72, 32);
+    okKeyBtn.backgroundColor = [self pinkAccent];
+    okKeyBtn.layer.cornerRadius = 8;
+    [okKeyBtn setTitle:@"Mở Key" forState:UIControlStateNormal];
+    [okKeyBtn setTitleColor:[UIColor colorWithRed:0.14 green:0.07 blue:0.12 alpha:1.0] forState:UIControlStateNormal];
+    okKeyBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
+    [okKeyBtn addTarget:self action:@selector(activateKey) forControlEvents:UIControlEventTouchUpInside];
+    [keyBox addSubview:okKeyBtn];
 
-    UIButton *lockBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    lockBtn.frame = CGRectMake(20 + (cw - 32) / 2.0, 74, (cw - 32) / 2.0, 30);
-    lockBtn.backgroundColor = [UIColor colorWithRed:0.25 green:0.15 blue:0.20 alpha:0.95];
-    lockBtn.layer.cornerRadius = 7;
-    [lockBtn setTitle:@"Khóa Lại Key" forState:UIControlStateNormal];
-    [lockBtn setTitleColor:[UIColor colorWithRed:1.0 green:0.70 blue:0.75 alpha:1.0] forState:UIControlStateNormal];
-    lockBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
-    [lockBtn addTarget:self action:@selector(lockKeyAction) forControlEvents:UIControlEventTouchUpInside];
-    [keyCard addSubview:lockBtn];
+    UIButton *clearKeyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    clearKeyBtn.frame = CGRectMake(12, 88, w - 24, 28);
+    [clearKeyBtn setTitle:@"Khóa lại Key" forState:UIControlStateNormal];
+    [clearKeyBtn setTitleColor:[self pinkAccent] forState:UIControlStateNormal];
+    clearKeyBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    [clearKeyBtn addTarget:self action:@selector(lockKey) forControlEvents:UIControlEventTouchUpInside];
+    [keyBox addSubview:clearKeyBtn];
 
-    self.keyStatusLabel = [[UILabel alloc] initWithFrame:CGRectMake(12, 108, cw - 24, 22)];
-    self.keyStatusLabel.font = [UIFont boldSystemFontOfSize:11.5];
-    self.keyStatusLabel.text = self.isKeyUnlocked ? @"Trạng thái: Đã mở khóa" : @"Trạng thái: Đang khóa (chưa nhập key đúng)";
-    self.keyStatusLabel.textColor = self.isKeyUnlocked
-        ? [UIColor colorWithRed:0.55 green:0.90 blue:0.68 alpha:1.0]
-        : [UIColor colorWithRed:0.95 green:0.55 blue:0.68 alpha:1.0];
-    [keyCard addSubview:self.keyStatusLabel];
+    [self.bodyScroll addSubview:keyBox];
+    y += 136;
 
-    [self.contentPanel addSubview:keyCard];
+    UIView *infoBox = [[UIView alloc] initWithFrame:CGRectMake(0, y, w, 114)];
+    infoBox.backgroundColor = [self cardDark];
+    infoBox.layer.cornerRadius = 14;
+    infoBox.layer.borderWidth = 1.0;
+    infoBox.layer.borderColor = [self borderRose].CGColor;
 
-    UIButton *resetBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    resetBtn.frame = CGRectMake(0, 150, cw, 36);
-    resetBtn.backgroundColor = [UIColor colorWithRed:0.22 green:0.18 blue:0.30 alpha:0.95];
-    resetBtn.layer.cornerRadius = 8;
-    [resetBtn setTitle:@"Đặt Lại Vị Trí Nút Nổi VDS" forState:UIControlStateNormal];
-    [resetBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    resetBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12];
-    [resetBtn addTarget:self action:@selector(resetFloatingBtn) forControlEvents:UIControlEventTouchUpInside];
-    [self.contentPanel addSubview:resetBtn];
+    NSArray<NSArray<NSString *> *> *rows = @[
+        @[@"Chế độ:", @"NguyenHoang VDS"],
+        @[@"Xác thực:", self.isUnlocked ? @"Đã nhập Key" : @"Bắt buộc nhập Key"],
+        @[@"FPS chuẩn:", [NSString stringWithFormat:@"%ld FPS", (long)self.targetFPS]],
+        @[@"Hàng đợi:", [NSString stringWithFormat:@"%lu frame", (unsigned long)self.tasks.count]]
+    ];
+    for (NSInteger i = 0; i < rows.count; i++) {
+        UILabel *l = [[UILabel alloc] initWithFrame:CGRectMake(14, 10 + i * 24, 90, 20)];
+        l.text = rows[i][0];
+        l.textColor = [UIColor colorWithRed:0.72 green:0.68 blue:0.76 alpha:1.0];
+        l.font = [UIFont systemFontOfSize:12];
+        [infoBox addSubview:l];
+
+        UILabel *r = [[UILabel alloc] initWithFrame:CGRectMake(108, 10 + i * 24, w - 122, 20)];
+        r.text = rows[i][1];
+        r.textColor = [UIColor whiteColor];
+        r.font = [UIFont boldSystemFontOfSize:12];
+        [infoBox addSubview:r];
+    }
+    [self.bodyScroll addSubview:infoBox];
+    y += 124;
+
+    UIButton *resetPosBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    resetPosBtn.frame = CGRectMake(0, y, w, 38);
+    resetPosBtn.backgroundColor = [self cardDark];
+    resetPosBtn.layer.cornerRadius = 12;
+    resetPosBtn.layer.borderWidth = 1.0;
+    resetPosBtn.layer.borderColor = [self borderRose].CGColor;
+    [resetPosBtn setTitle:@"◎  Đặt Lại Vị Trí Nút & Menu" forState:UIControlStateNormal];
+    [resetPosBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    resetPosBtn.titleLabel.font = [UIFont boldSystemFontOfSize:12.5];
+    [resetPosBtn addTarget:self action:@selector(resetLayout) forControlEvents:UIControlEventTouchUpInside];
+    [self.bodyScroll addSubview:resetPosBtn];
+    y += 48;
+
+    self.bodyScroll.contentSize = CGSizeMake(w, y + 10);
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
@@ -433,143 +563,210 @@ typedef NS_ENUM(NSInteger, VDSEditMode) {
     return YES;
 }
 
-- (void)verifyKeyAction {
-    [self.keyInputField resignFirstResponder];
-    NSString *entered = [self.keyInputField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if ([entered isEqualToString:kVDSValidLocalKey]) {
-        self.isKeyUnlocked = YES;
+- (void)activateKey {
+    [self.keyField resignFirstResponder];
+    NSString *input = [self.keyField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([input isEqualToString:kVDSValidLocalKey]) {
+        self.isUnlocked = YES;
         [[NSUserDefaults standardUserDefaults] setBool:YES forKey:kVDSUnlockedKey];
-        [[NSUserDefaults standardUserDefaults] setObject:entered forKey:kVDSSavedKeyValue];
-        [[NSUserDefaults standardUserDefaults] synchronize];
-        self.keyStatusLabel.text = @"Trạng thái: Kích hoạt thành công!";
-        self.keyStatusLabel.textColor = [UIColor colorWithRed:0.55 green:0.90 blue:0.68 alpha:1.0];
+        [[NSUserDefaults standardUserDefaults] setObject:input forKey:kVDSSavedKeyValue];
+        [self refreshKeyUI];
+        [self popup:@"Thành Công" msg:@"Đã mở khóa đầy đủ tính năng VDS."];
     } else {
-        self.isKeyUnlocked = NO;
+        self.isUnlocked = NO;
         [[NSUserDefaults standardUserDefaults] setBool:NO forKey:kVDSUnlockedKey];
-        self.keyStatusLabel.text = @"Trạng thái: Key không đúng!";
-        self.keyStatusLabel.textColor = [UIColor colorWithRed:0.95 green:0.55 blue:0.68 alpha:1.0];
+        [self refreshKeyUI];
+        [self popup:@"Sai Key" msg:@"Key nhập chưa đúng, vui lòng kiểm tra lại."];
     }
 }
 
-- (void)lockKeyAction {
-    self.isKeyUnlocked = NO;
-    self.autoCodeByFrame = NO;
-    self.autoImageByFrame = NO;
+- (void)lockKey {
+    self.isUnlocked = NO;
     [[NSUserDefaults standardUserDefaults] setBool:NO forKey:kVDSUnlockedKey];
-    self.keyStatusLabel.text = @"Trạng thái: Đã khóa key";
-    self.keyStatusLabel.textColor = [UIColor colorWithRed:0.95 green:0.55 blue:0.68 alpha:1.0];
+    [self refreshKeyUI];
 }
 
-- (void)resetFloatingBtn {
-    self.floatingBtn.frame = CGRectMake(20, 140, 50, 50);
+- (void)resetLayout {
+    self.floatingBtn.frame = CGRectMake(18, 130, 48, 48);
+    CGSize p = self.menuCard.superview.bounds.size;
+    self.menuCard.center = CGPointMake(p.width / 2.0, p.height / 2.0);
+    [self popup:@"Đã Đặt Lại" msg:@"Đã đưa nút nổi và menu về vị trí mặc định."];
 }
 
-- (void)toggleMenu {
-    self.isMenuOpen = !self.isMenuOpen;
-    self.menuContainer.hidden = !self.isMenuOpen;
-}
-
-- (void)onToggleAutoCode:(UISwitch *)sender {
-    if (![self ensureKeyUnlockedOrPrompt]) {
-        sender.on = NO;
-        return;
+- (void)onGridTileTap:(UIButton *)btn {
+    switch (btn.tag) {
+        case 0:
+            [self askImageSourceAndRun];
+            break;
+        case 1:
+            [self pickQRImages];
+            break;
+        case 2:
+            [self openSettingTab];
+            break;
+        case 3:
+            [self pickVideoToSplitFrames];
+            break;
+        case 4:
+            [self scanVideoStarRuntime];
+            break;
+        case 5:
+            [self popup:@"Hướng Dẫn" msg:@"1. Vào CÀI ĐẶT nhập Key để mở khóa.\n2. Nhập lớp: hỏi Thư viện hoặc Ảnh sẵn.\n3. Quét QR: tự giải mã QR từ ảnh theo frame.\n4. Chia Frame: tách mốc khung hình từ video.\n5. Soi Class: dò tên class/hàm nội bộ của Video Star."];
+            break;
+        default:
+            break;
     }
-    self.autoCodeByFrame = sender.isOn;
 }
 
-- (void)onToggleAutoImage:(UISwitch *)sender {
-    if (![self ensureKeyUnlockedOrPrompt]) {
-        sender.on = NO;
-        return;
-    }
-    self.autoImageByFrame = sender.isOn;
-    if (sender.isOn) {
-        [self askImageSourceForFrames];
-    }
-}
-
-- (void)promptCodeFrames {
-    if (![self ensureKeyUnlockedOrPrompt]) return;
-
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Nhập Code Theo Khung Hình"
-                                                                    message:@"Nhập danh sách code/preset cách nhau bởi dấu phẩy (,). Hệ thống ánh xạ lần lượt theo frame (FPS hiện tại: 30)."
-                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addTextFieldWithConfigurationHandler:^(UITextField * _Nonnull tf) {
-        tf.placeholder = @"VD: CODE_01, CODE_02, CODE_03";
-    }];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
-    [alert addAction:[UIAlertAction actionWithTitle:@"Chạy Theo Frame"
-                                             style:UIAlertActionStyleDefault
-                                           handler:^(UIAlertAction * _Nonnull action) {
-        NSString *raw = alert.textFields.firstObject.text ?: @"";
-        NSArray<NSString *> *parts = [raw componentsSeparatedByString:@","];
-        [self.frameQueue removeAllObjects];
-        NSInteger idx = 0;
-        for (NSString *p in parts) {
-            NSString *trimmed = [p stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-            if (trimmed.length == 0) continue;
-            VDSFrameQueueItem *item = [[VDSFrameQueueItem alloc] init];
-            item.frameIndex = idx;
-            item.timestampSec = (CGFloat)idx / (CGFloat)MAX(self.projectFPS, 1);
-            item.codePayload = trimmed;
-            [self.frameQueue addObject:item];
-            idx++;
-        }
-        [self executeFrameQueueWithMode:VDSEditModeCodePerFrame];
-    }]];
-    [[self topMostViewController] presentViewController:alert animated:YES completion:nil];
-}
-
-- (void)askImageSourceForFrames {
-    if (![self ensureKeyUnlockedOrPrompt]) return;
+- (void)askImageSourceAndRun {
+    if (![self checkKeyBeforeRun]) return;
 
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Chọn Nguồn Ảnh Theo Khung Hình"
-                                                                  message:@"Bạn muốn chọn ảnh từ Thư viện ảnh hay dùng Ảnh có sẵn theo khung hình?"
+                                                                  message:@"Bạn muốn chọn ảnh trong thư viện hay ảnh có sẵn theo khung hình?"
                                                            preferredStyle:UIAlertControllerStyleActionSheet];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"Ảnh Trong Thư Viện"
                                              style:UIAlertActionStyleDefault
                                            handler:^(UIAlertAction * _Nonnull action) {
-        [self openPhotoLibraryPicker];
+        self.pendingPickerPurpose = 1;
+        PHPickerConfiguration *cfg = [[PHPickerConfiguration alloc] init];
+        cfg.filter = [PHPickerFilter imagesFilter];
+        cfg.selectionLimit = 0;
+        PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:cfg];
+        picker.delegate = self;
+        [[self topVC] presentViewController:picker animated:YES completion:nil];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"Ảnh Có Sẵn Theo Khung Hình"
                                              style:UIAlertActionStyleDefault
                                            handler:^(UIAlertAction * _Nonnull action) {
-        NSArray<UIImage *> *presets = [self loadBuiltInFramePresets];
-        if (presets.count == 0) {
-            [self showSimpleAlert:@"Chưa có ảnh sẵn"
-                            message:@"Hãy chép ảnh vào thư mục Documents/VDSPresets của app rồi thử lại."];
-            return;
+        NSString *doc = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
+        NSString *dir = [doc stringByAppendingPathComponent:@"VDSPresets"];
+        NSArray<NSString *> *files = [[[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+        [self.tasks removeAllObjects];
+        NSInteger idx = 0;
+        for (NSString *f in files) {
+            NSString *ext = f.pathExtension.lowercaseString;
+            if ([ext isEqualToString:@"jpg"] || [ext isEqualToString:@"jpeg"] || [ext isEqualToString:@"png"]) {
+                UIImage *img = [UIImage imageWithContentsOfFile:[dir stringByAppendingPathComponent:f]];
+                if (img) {
+                    VDSFrameTask *t = [[VDSFrameTask alloc] init];
+                    t.frameIndex = idx;
+                    t.timeSec = (CGFloat)idx / (CGFloat)MAX(self.targetFPS, 1);
+                    t.frameImage = img;
+                    [self.tasks addObject:t];
+                    idx++;
+                }
+            }
         }
-        [self buildImageQueueFromArray:presets];
-        [self executeFrameQueueWithMode:VDSEditModeImagePerFrame];
+        if (self.tasks.count == 0) {
+            [self popup:@"Chưa Có Ảnh Sẵn" msg:@"Hãy chép ảnh vào thư mục Documents/VDSPresets của app."];
+        } else {
+            [self popup:@"Đã Xếp Hàng Khung Hình" msg:[NSString stringWithFormat:@"Đã nạp %lu ảnh khung hình sẵn.", (unsigned long)self.tasks.count]];
+        }
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"Hủy" style:UIAlertActionStyleCancel handler:nil]];
-    [[self topMostViewController] presentViewController:sheet animated:YES completion:nil];
+    [[self topVC] presentViewController:sheet animated:YES completion:nil];
 }
 
-- (void)openPhotoLibraryPicker {
-    PHPickerConfiguration *config = [[PHPickerConfiguration alloc] init];
-    config.filter = [PHPickerFilter imagesFilter];
-    config.selectionLimit = 0; // Chọn nhiều ảnh theo thứ tự khung hình
-
-    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:config];
+- (void)pickQRImages {
+    if (![self checkKeyBeforeRun]) return;
+    self.pendingPickerPurpose = 2;
+    PHPickerConfiguration *cfg = [[PHPickerConfiguration alloc] init];
+    cfg.filter = [PHPickerFilter imagesFilter];
+    cfg.selectionLimit = 0;
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:cfg];
     picker.delegate = self;
-    [[self topMostViewController] presentViewController:picker animated:YES completion:nil];
+    [[self topVC] presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)pickVideoToSplitFrames {
+    if (![self checkKeyBeforeRun]) return;
+    self.pendingPickerPurpose = 3;
+    PHPickerConfiguration *cfg = [[PHPickerConfiguration alloc] init];
+    cfg.filter = [PHPickerFilter videosFilter];
+    cfg.selectionLimit = 1;
+    PHPickerViewController *picker = [[PHPickerViewController alloc] initWithConfiguration:cfg];
+    picker.delegate = self;
+    [[self topVC] presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)decodeQRFromImage:(UIImage *)img completion:(void(^)(NSString *decoded))completion {
+    CGImageRef cgImg = img.CGImage;
+    if (!cgImg) {
+        completion(@"");
+        return;
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        VNDetectBarcodesRequest *req = [[VNDetectBarcodesRequest alloc] initWithCompletionHandler:^(VNRequest * _Nonnull request, NSError * _Nullable error) {
+            NSMutableArray<NSString *> *vals = [NSMutableArray array];
+            for (VNBarcodeObservation *obs in request.results) {
+                if (obs.payloadStringValue.length > 0) {
+                    [vals addObject:obs.payloadStringValue];
+                }
+            }
+            NSString *joined = vals.count > 0 ? [vals componentsJoinedByString:@" | "] : @"[Không đọc được QR]";
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(joined);
+            });
+        }];
+        req.symbologies = @[VNBarcodeSymbologyQR];
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithCGImage:cgImg options:@{}];
+        [handler performRequests:@[req] error:nil];
+    });
+}
+
+- (void)splitVideoIntoFrameMarks:(NSURL *)videoURL {
+    AVAsset *asset = [AVAsset assetWithURL:videoURL];
+    Float64 duration = CMTimeGetSeconds(asset.duration);
+    if (isnan(duration) || duration <= 0) {
+        [self popup:@"Lỗi Video" msg:@"Không đọc được độ dài video đã chọn."];
+        return;
+    }
+
+    [self.tasks removeAllObjects];
+    // Lấy mốc chia mỗi 0.5s (tương đương 15 frame ở 30FPS) để tránh treo máy khi video dài
+    CGFloat stepSec = 0.5;
+    NSInteger idx = 0;
+    for (CGFloat tSec = 0; tSec < duration && idx < 120; tSec += stepSec) {
+        VDSFrameTask *task = [[VDSFrameTask alloc] init];
+        task.frameIndex = (NSInteger)llround(tSec * self.targetFPS);
+        task.timeSec = tSec;
+        [self.tasks addObject:task];
+        idx++;
+    }
+
+    [self popup:@"Đã Chia Khung Hình"
+            msg:[NSString stringWithFormat:@"Video dài %.1fs -> tạo %lu mốc khung hình (chuẩn %ld FPS).",
+                 duration, (unsigned long)self.tasks.count, (long)self.targetFPS]];
 }
 
 - (void)picker:(PHPickerViewController *)picker didFinishPicking:(NSArray<PHPickerResult *> *)results {
     [picker dismissViewControllerAnimated:YES completion:nil];
     if (results.count == 0) return;
 
-    [self.pickedLibraryImages removeAllObjects];
-    dispatch_group_t group = dispatch_group_create();
-    NSMutableArray<UIImage *> *collected = [NSMutableArray arrayWithCapacity:results.count];
-    for (NSUInteger i = 0; i < results.count; i++) {
-        [collected addObject:[UIImage new]];
+    if (self.pendingPickerPurpose == 3) {
+        NSItemProvider *provider = results.firstObject.itemProvider;
+        NSString *movieType = UTTypeMovie.identifier;
+        if ([provider hasItemConformingToTypeIdentifier:movieType]) {
+            [provider loadFileRepresentationForTypeIdentifier:movieType completionHandler:^(NSURL * _Nullable url, NSError * _Nullable error) {
+                if (!url) return;
+                NSURL *tmpCopy = [NSURL fileURLWithPath:[NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"vds_split_%@", url.lastPathComponent]]];
+                [[NSFileManager defaultManager] removeItemAtURL:tmpCopy error:nil];
+                [[NSFileManager defaultManager] copyItemAtURL:url toURL:tmpCopy error:nil];
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [self splitVideoIntoFrameMarks:tmpCopy];
+                });
+            }];
+        }
+        return;
     }
+
+    [self.tasks removeAllObjects];
+    dispatch_group_t group = dispatch_group_create();
+    NSMutableArray<UIImage *> *imgs = [NSMutableArray arrayWithCapacity:results.count];
+    for (NSUInteger i = 0; i < results.count; i++) [imgs addObject:[UIImage new]];
 
     for (NSUInteger i = 0; i < results.count; i++) {
         NSItemProvider *provider = results[i].itemProvider;
@@ -577,8 +774,8 @@ typedef NS_ENUM(NSInteger, VDSEditMode) {
             dispatch_group_enter(group);
             [provider loadObjectOfClass:[UIImage class] completionHandler:^(__kindof id<NSItemProviderReading>  _Nullable object, NSError * _Nullable error) {
                 if ([object isKindOfClass:[UIImage class]]) {
-                    @synchronized (collected) {
-                        collected[i] = (UIImage *)object;
+                    @synchronized (imgs) {
+                        imgs[i] = (UIImage *)object;
                     }
                 }
                 dispatch_group_leave(group);
@@ -587,90 +784,91 @@ typedef NS_ENUM(NSInteger, VDSEditMode) {
     }
 
     dispatch_group_notify(group, dispatch_get_main_queue(), ^{
-        for (UIImage *img in collected) {
-            if (img.size.width > 0 && img.size.height > 0) {
-                [self.pickedLibraryImages addObject:img];
+        if (self.pendingPickerPurpose == 1) {
+            NSInteger idx = 0;
+            for (UIImage *im in imgs) {
+                if (im.size.width > 0) {
+                    VDSFrameTask *t = [[VDSFrameTask alloc] init];
+                    t.frameIndex = idx;
+                    t.timeSec = (CGFloat)idx / (CGFloat)MAX(self.targetFPS, 1);
+                    t.frameImage = im;
+                    [self.tasks addObject:t];
+                    idx++;
+                }
             }
+            [self popup:@"Đã Nạp Ảnh Theo Frame" msg:[NSString stringWithFormat:@"Đã xếp %lu khung hình ảnh.", (unsigned long)self.tasks.count]];
+        } else if (self.pendingPickerPurpose == 2) {
+            NSMutableArray<NSString *> *decodedList = [NSMutableArray array];
+            dispatch_group_t qrGroup = dispatch_group_create();
+            for (NSUInteger i = 0; i < imgs.count; i++) {
+                UIImage *im = imgs[i];
+                if (im.size.width <= 0) continue;
+                dispatch_group_enter(qrGroup);
+                [self decodeQRFromImage:im completion:^(NSString *decoded) {
+                    VDSFrameTask *t = [[VDSFrameTask alloc] init];
+                    t.frameIndex = (NSInteger)i;
+                    t.timeSec = (CGFloat)i / (CGFloat)MAX(self.targetFPS, 1);
+                    t.qrText = decoded;
+                    @synchronized (self.tasks) {
+                        [self.tasks addObject:t];
+                        [decodedList addObject:[NSString stringWithFormat:@"F%lu: %@", (unsigned long)i, decoded]];
+                    }
+                    dispatch_group_leave(qrGroup);
+                }];
+            }
+            dispatch_group_notify(qrGroup, dispatch_get_main_queue(), ^{
+                NSString *summary = decodedList.count > 0 ? [decodedList componentsJoinedByString:@"\n"] : @"Không có QR hợp lệ.";
+                [self popup:@"Kết Quả Quét QR" msg:summary];
+            });
         }
-        [self buildImageQueueFromArray:self.pickedLibraryImages];
-        [self executeFrameQueueWithMode:VDSEditModeImagePerFrame];
     });
 }
 
-- (void)buildImageQueueFromArray:(NSArray<UIImage *> *)images {
-    [self.frameQueue removeAllObjects];
-    for (NSUInteger i = 0; i < images.count; i++) {
-        VDSFrameQueueItem *item = [[VDSFrameQueueItem alloc] init];
-        item.frameIndex = (NSInteger)i;
-        item.timestampSec = (CGFloat)i / (CGFloat)MAX(self.projectFPS, 1);
-        item.presetImage = images[i];
-        [self.frameQueue addObject:item];
-    }
-}
-
-- (void)executeFrameQueueWithMode:(VDSEditMode)mode {
-    if (self.frameQueue.count == 0) return;
-
-    // Duyệt từng frame theo hàng đợi; khi có class/selector thật của Video Star thì gắn vào đây
-    for (VDSFrameQueueItem *item in self.frameQueue) {
-        if (mode == VDSEditModeCodePerFrame) {
-            [self applyCode:item.codePayload atFrame:item.frameIndex timeSec:item.timestampSec];
-        } else {
-            [self applyImage:item.presetImage atFrame:item.frameIndex timeSec:item.timestampSec];
-        }
-    }
-
-    NSString *modeLabel = (mode == VDSEditModeCodePerFrame) ? @"Code" : @"Ảnh";
-    [self showSimpleAlert:@"Hoàn Tất Nạp Hàng Đợi"
-                    message:[NSString stringWithFormat:@"Đã chuẩn bị %lu khung hình %@ (FPS: %ld).",
-                             (unsigned long)self.frameQueue.count, modeLabel, (long)self.projectFPS]];
-}
-
-- (void)applyCode:(NSString *)code atFrame:(NSInteger)frame timeSec:(CGFloat)sec {
-    // Móc nối selector nhập code/preset của Video Star tại đây sau khi soi tên class
-    NSLog(@"[VDSMenu] Frame %ld (%.2fs) -> Code: %@", (long)frame, sec, code);
-}
-
-- (void)applyImage:(UIImage *)image atFrame:(NSInteger)frame timeSec:(CGFloat)sec {
-    // Móc nối selector chèn layer/ảnh của Video Star tại đây sau khi soi tên class
-    NSLog(@"[VDSMenu] Frame %ld (%.2fs) -> Image size: %@", (long)frame, sec, NSStringFromCGSize(image.size));
-}
-
-- (void)dumpRuntimeClassesPreview {
-    if (![self ensureKeyUnlockedOrPrompt]) return;
+- (void)scanVideoStarRuntime {
+    if (![self checkKeyBeforeRun]) return;
 
     unsigned int count = 0;
     Class *classes = objc_copyClassList(&count);
-    NSMutableArray<NSString *> *matched = [NSMutableArray array];
+    NSMutableArray<NSString *> *found = [NSMutableArray array];
+    NSArray<NSString *> *keywords = @[@"Scene", @"Layer", @"Preset", @"QR", @"Timeline", @"Keyframe", @"VideoStar"];
+
     for (unsigned int i = 0; i < count; i++) {
-        const char *cName = class_getName(classes[i]);
-        NSString *name = [NSString stringWithUTF8String:cName ?: ""];
-        if ([name containsString:@"Scene"] || [name containsString:@"Layer"] || [name containsString:@"QR"] || [name containsString:@"Preset"]) {
-            [matched addObject:name];
-            if (matched.count >= 25) break;
+        const char *cname = class_getName(classes[i]);
+        NSString *name = [NSString stringWithUTF8String:cname ?: ""];
+        if ([name hasPrefix:@"_"] || [name hasPrefix:@"NS"] || [name hasPrefix:@"UI"] || [name hasPrefix:@"CA"] || [name hasPrefix:@"VN"] || [name hasPrefix:@"AV"]) {
+            continue;
         }
+        for (NSString *kw in keywords) {
+            if ([name containsString:kw]) {
+                [found addObject:name];
+                break;
+            }
+        }
+        if (found.count >= 30) break;
     }
     free(classes);
 
-    NSString *preview = matched.count > 0 ? [matched componentsJoinedByString:@"\n"] : @"Không tìm thấy tên class khớp từ khóa.";
-    [self showSimpleAlert:@"Runtime Class Preview" message:preview];
+    NSString *msg = found.count > 0
+        ? [found componentsJoinedByString:@"\n"]
+        : @"Không tìm thấy class khớp từ khóa trên bản app này.";
+    [self popup:@"Class Runtime Video Star" msg:msg];
 }
 
-- (void)showSimpleAlert:(NSString *)title message:(NSString *)message {
-    UIAlertController *alert = [UIAlertController alertControllerWithTitle:title
-                                                                    message:message
-                                                             preferredStyle:UIAlertControllerStyleAlert];
-    [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
-    [[self topMostViewController] presentViewController:alert animated:YES completion:nil];
+- (void)popup:(NSString *)title msg:(NSString *)msg {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title
+                                                               message:msg
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+    [[self topVC] presentViewController:a animated:YES completion:nil];
 }
 
 @end
 
-static void __attribute__((constructor)) vds_init(void) {
+static void __attribute__((constructor)) nh_vds_entry(void) {
     [[NSNotificationCenter defaultCenter] addObserverForName:UIApplicationDidFinishLaunchingNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification * _Nonnull note) {
-        [[VDSModMenuManager sharedInstance] setupOverlay];
+        [[VDSMenuController shared] startOverlay];
     }];
 }
